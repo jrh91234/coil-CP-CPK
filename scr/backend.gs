@@ -211,18 +211,74 @@ class SheetRepository {
   }
 
   addRecord(data) {
-    const sheet = this._getSheet();
-    const timestamp = new Date();
-    
-    sheet.appendRow([
-      timestamp,
-      data.machine,
-      data.part,
-      data.parameter,
-      data.operator,
-      data.value,
-      data.setupType || ""
-    ]);
+    return this.addRecords([data]);
+  }
+
+  /**
+   * บันทึกหลายแถวในครั้งเดียว (ใช้กับคิวที่ค้างจากเน็ตช้า)
+   * - ใช้เวลาที่เครื่องบันทึกจริง (clientTime / timestamp) ไม่ใช่เวลาที่อัปโหลดถึง
+   * - กันบันทึกซ้ำด้วย clientId: ถ้าเน็ตช้าจน client timeout แต่ server เขียนไปแล้ว
+   *   แล้ว client ส่งซ้ำ แถวนั้นจะถูกข้าม
+   */
+  addRecords(list) {
+    const records = (Array.isArray(list) ? list : []).filter(r => r && typeof r === "object");
+    if (records.length === 0) return { added: 0, skipped: 0 };
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const cache = CacheService.getScriptCache();
+      const ids = records.map(r => r.clientId ? "rec_" + String(r.clientId).substring(0, 60) : null);
+      const seen = cache.getAll(ids.filter(Boolean)) || {};
+
+      const rows = [];
+      const newIds = {};
+      records.forEach((data, i) => {
+        const key = ids[i];
+        if (key && (seen[key] || newIds[key])) return;
+        if (key) newIds[key] = "1";
+        rows.push([
+          SheetRepository.recordTime(data),
+          data.machine,
+          data.part,
+          data.parameter,
+          data.operator,
+          data.value,
+          data.setupType || ""
+        ]);
+      });
+
+      if (rows.length > 0) {
+        const sheet = this._getSheet();
+        sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
+        SpreadsheetApp.flush();
+        if (Object.keys(newIds).length > 0) cache.putAll(newIds, 21600); // จำไว้ 6 ชม.
+      }
+      return { added: rows.length, skipped: records.length - rows.length };
+    } finally {
+      lock.releaseLock();
+    }
+  }
+
+  // เวลาที่วัดจริงจากเครื่อง: clientTime (ms) > timestamp แบบ th-TH (พ.ศ.) > เวลาปัจจุบัน
+  static recordTime(data) {
+    const now = new Date();
+    const ms = Number(data && data.clientTime);
+    let t = null;
+    if (ms > 0) {
+      t = new Date(ms);
+    } else if (data && data.timestamp) {
+      const m = String(data.timestamp).replace(",", " ").trim()
+        .match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+      if (m) {
+        let y = Number(m[3]);
+        if (y > 2400) y -= 543;
+        t = new Date(y, Number(m[2]) - 1, Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6] || 0));
+      }
+    }
+    // กันเวลาเครื่องเพี้ยน: ต้องไม่อยู่ในอนาคต และไม่เก่ากว่า 30 วัน
+    if (!t || isNaN(t.getTime()) || t > now || now - t > 30 * 24 * 3600 * 1000) return now;
+    return t;
   }
 
   deleteRecord(rowNumber) {
@@ -634,6 +690,11 @@ function doPost(e) {
       const repo = new SheetRepository();
       repo.addRecord(postData.data);
       return ResponseHelper.success(null, "Data saved successfully");
+    }
+
+    if (postData.action === "add_batch") {
+      const repo = new SheetRepository();
+      return ResponseHelper.success(repo.addRecords(postData.data), "Batch saved");
     }
 
     if (postData.action === "verify_settings_password") {
