@@ -193,7 +193,7 @@ class InspectionScheduleModule {
             const now = Date.now();
             const today = StatUtils.dateToISO(new Date(WorkTime.prodDayStart(now)));
             const params = new URLSearchParams({ action: 'get', from: today, to: today });
-            const res = await fetch(`${AppConfig.GOOGLE_SHEET_URL}?${params.toString()}`);
+            const res = await fetchWithTimeout(`${AppConfig.GOOGLE_SHEET_URL}?${params.toString()}`, {}, 30000);
             const json = await res.json();
             this.serverRecords = (json.data || [])
                 .map(r => ({ ...r, ts: this._toTs(r.timestamp) }))
