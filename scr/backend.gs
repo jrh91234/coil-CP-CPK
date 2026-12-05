@@ -385,17 +385,41 @@ class AppearancePhotoRepository {
     return it.hasNext() ? it.next() : parent.createFolder(name);
   }
 
-  // ใช้ lock กันสองเครื่องอัปโหลดพร้อมกันแล้วสร้างโฟลเดอร์เดือน/เครื่องซ้ำ
+  _findSubFolder(parent, name) {
+    const it = parent.getFoldersByName(name);
+    return it.hasNext() ? it.next() : null;
+  }
+
+  // หาโฟลเดอร์ เดือน/เครื่อง — กรณีปกติ (โฟลเดอร์มีอยู่แล้ว) ไม่ต้องรอ lock
+  // เดิมรอ script lock ตัวเดียวกับการบันทึกข้อมูลการวัด (ชีตใหญ่ เขียนช้า) จนรูปที่ 2-3 หมดเวลารอ lock
   _targetFolder(machine, now) {
-    const lock = LockService.getScriptLock();
-    lock.waitLock(20000);
-    try {
-      const month = Utilities.formatDate(now, "Asia/Bangkok", "yyyy-MM");
-      const monthFolder = this._getOrCreateSubFolder(this._rootFolder(), month);
-      return this._getOrCreateSubFolder(monthFolder, AppearancePhotoRepository.safeName(machine) || "Unknown");
-    } finally {
-      lock.releaseLock();
+    const month = Utilities.formatDate(now, "Asia/Bangkok", "yyyy-MM");
+    const name = AppearancePhotoRepository.safeName(machine) || "Unknown";
+    const cache = CacheService.getScriptCache();
+    const cacheKey = "apfolder_" + month + "_" + name;
+
+    const cachedId = cache.get(cacheKey);
+    if (cachedId) {
+      try { return DriveApp.getFolderById(cachedId); } catch (err) { /* ถูกลบ/ย้าย — หาใหม่ */ }
     }
+
+    const root = this._rootFolder();
+    let monthFolder = this._findSubFolder(root, month);
+    let folder = monthFolder ? this._findSubFolder(monthFolder, name) : null;
+
+    if (!folder) {
+      // ต้องสร้างโฟลเดอร์ใหม่ (ครั้งแรกของเดือน/เครื่อง) — ใช้ document lock แยกจากการบันทึกข้อมูลการวัด
+      const lock = LockService.getDocumentLock() || LockService.getScriptLock();
+      lock.waitLock(30000);
+      try {
+        monthFolder = this._getOrCreateSubFolder(root, month);
+        folder = this._getOrCreateSubFolder(monthFolder, name);
+      } finally {
+        lock.releaseLock();
+      }
+    }
+    cache.put(cacheKey, folder.getId(), 21600);
+    return folder;
   }
 
   static safeName(text) {
@@ -475,6 +499,14 @@ class AppearanceRepository {
       throw new Error("ผลไม่ผ่าน ต้องกรอกหมายเหตุ");
     }
 
+    // กันบันทึกซ้ำ: ถ้าเน็ตช้าจนหน้าเว็บหมดเวลารอ แต่ server บันทึกไปแล้ว แล้วผู้ใช้กดบันทึกอีกครั้ง
+    // (รูปชุดเดิม = ผลตรวจครั้งเดิม) ให้ตอบผลเดิมกลับไปแทนการเพิ่มแถวซ้ำ
+    const cache = CacheService.getScriptCache();
+    const dedupeKey = "ap_" + Utilities.base64EncodeWebSafe(
+      Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, photos.map(p => p.id).join("|")));
+    const already = cache.get(dedupeKey);
+    if (already) return JSON.parse(already);
+
     const timestamp = new Date();
     this._getSheet().appendRow([
       timestamp,
@@ -490,7 +522,9 @@ class AppearanceRepository {
       JSON.stringify(checklist.map(c => ({ label: String(c.label), result: c.result }))),
       photos.map(p => String(p.label || "")).join("\n")
     ]);
-    return { timestamp: ResponseHelper.formatDate(timestamp), ts: timestamp.getTime(), result: result };
+    const saved = { timestamp: ResponseHelper.formatDate(timestamp), ts: timestamp.getTime(), result: result };
+    cache.put(dedupeKey, JSON.stringify(saved), 21600);
+    return saved;
   }
 
   /**
@@ -547,12 +581,20 @@ class AppearanceRepository {
     return { records: records, lastByMachine: lastByMachine, lastActivityByMachine: lastActivityByMachine };
   }
 
-  // อ่านเฉพาะคอลัมน์ Timestamp + Machine_ID ของชีตวัดขนาด (เบา ไม่ดึงทั้งชีต)
+  // เวลาบันทึกวัดขนาดล่าสุดของแต่ละเครื่อง — อ่านเฉพาะช่วงท้ายชีต
+  // (เดิมอ่าน 2 คอลัมน์ของทั้งชีตเป็นแสนแถว ทุกครั้งที่แท็บเล็ตทุกเครื่องโหลดหน้าตรวจสภาพ — เป็นต้นเหตุ Apps Script คิวล้น)
+  // ใช้แค่ดูว่าเครื่องเดินอยู่ในกะ/OT หรือไม่ จึงพอแค่ข้อมูลไม่กี่วันล่าสุด + cache 2 นาที
   _lastMeasurementByMachine() {
+    const cache = CacheService.getScriptCache();
+    const cached = cache.get("lastMeasByMachine");
+    if (cached) return JSON.parse(cached);
     const result = {};
     const sheet = this.ss.getSheetByName(Config.SHEET_NAME);
     if (!sheet || sheet.getLastRow() < 2) return result;
-    const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+    const lastRow = sheet.getLastRow();
+    const TAIL_ROWS = 8000; // ราว 5-7 วันล่าสุด
+    const firstRow = Math.max(2, lastRow - TAIL_ROWS + 1);
+    const values = sheet.getRange(firstRow, 1, lastRow - firstRow + 1, 2).getValues();
     for (let i = 0; i < values.length; i++) {
       const ts = (values[i][0] instanceof Date) ? values[i][0] : new Date(values[i][0]);
       const machine = String(values[i][1] || "");
@@ -560,6 +602,7 @@ class AppearanceRepository {
       const time = ts.getTime();
       if (!result[machine] || result[machine] < time) result[machine] = time;
     }
+    try { cache.put("lastMeasByMachine", JSON.stringify(result), 120); } catch (err) { /* ignore */ }
     return result;
   }
 }
