@@ -319,7 +319,13 @@ class GoogleSheetService {
     constructor(url, onSyncUpdate) {
         this.url = url;
         this.onSyncUpdate = onSyncUpdate;
-        this.pendingQueue = JSON.parse(localStorage.getItem('cpk_pending_queue') || '[]');
+        try {
+            this.pendingQueue = JSON.parse(localStorage.getItem('cpk_pending_queue') || '[]');
+            if (!Array.isArray(this.pendingQueue)) this.pendingQueue = [];
+        } catch (e) {
+            console.error('อ่านคิวรออัปโหลดไม่ได้:', e);
+            this.pendingQueue = [];
+        }
         // รายการเก่าในคิวที่ยังไม่มี clientId — ใส่ให้ เพื่อให้ server กันบันทึกซ้ำได้
         let patched = false;
         this.pendingQueue.forEach(r => { if (!r.clientId) { r.clientId = GoogleSheetService.newClientId(); patched = true; } });
@@ -338,9 +344,34 @@ class GoogleSheetService {
         return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
     }
 
+    // เขียนคิวรออัปโหลดลงเครื่อง — ห้าม throw: ถ้า localStorage เต็ม (มักเพราะ cache รูปตำแหน่งวัด)
+    // เดิมจะทำให้ "บันทึกไม่ได้" และการโหลดข้อมูลถูกนับเป็นเชื่อมต่อไม่สำเร็จ
     _saveQueueToLocal() {
-        localStorage.setItem('cpk_pending_queue', JSON.stringify(this.pendingQueue));
+        const json = JSON.stringify(this.pendingQueue);
+        try {
+            localStorage.setItem('cpk_pending_queue', json);
+            this.storageFull = false;
+        } catch (e) {
+            // ล้างของที่ไม่สำคัญ (cache รูป) ให้คิวข้อมูลการวัดก่อน แล้วลองใหม่
+            GoogleSheetService.clearImageCache();
+            try {
+                localStorage.setItem('cpk_pending_queue', json);
+                this.storageFull = false;
+            } catch (e2) {
+                // ยังไม่พอ — เก็บในหน่วยความจำต่อ (ข้อมูลยังอัปโหลดได้ แต่ถ้าปิดหน้าก่อนอัปโหลดเสร็จจะหาย)
+                this.storageFull = true;
+                console.error('localStorage เต็ม บันทึกคิวลงเครื่องไม่ได้:', e2);
+            }
+        }
         if (this.onSyncUpdate) this.onSyncUpdate(this.pendingQueue.length);
+    }
+
+    static clearImageCache() {
+        try {
+            Object.keys(localStorage)
+                .filter(k => k.startsWith('cpk_img_'))
+                .forEach(k => localStorage.removeItem(k));
+        } catch (e) { /* ignore */ }
     }
 
     async save(record) {
@@ -841,6 +872,19 @@ class DashboardUI {
 
     _writeImageCache(itemKey, version, dataUrl) {
         const payload = JSON.stringify({ v: String(version ?? ''), d: dataUrl });
+        // จำกัด cache รูปไม่เกิน ~2.5 MB — เหลือที่ให้คิวข้อมูลการวัดเสมอ (Local Storage มีราว 5 MB)
+        const MAX_IMG_BYTES = 2.5 * 1024 * 1024;
+        if (payload.length * 2 > MAX_IMG_BYTES) return; // รูปใหญ่เกิน ไม่เก็บ cache
+        try {
+            const myKey = this._imageCacheKey(itemKey);
+            let used = 0;
+            Object.keys(localStorage).forEach(k => {
+                if (k.startsWith('cpk_img_') && k !== myKey) used += (localStorage.getItem(k) || '').length * 2;
+            });
+            if (used + payload.length * 2 > MAX_IMG_BYTES) {
+                Object.keys(localStorage).filter(k => k.startsWith('cpk_img_')).forEach(k => localStorage.removeItem(k));
+            }
+        } catch (e) { /* ignore */ }
         try {
             localStorage.setItem(this._imageCacheKey(itemKey), payload);
         } catch (e) {
@@ -2578,6 +2622,10 @@ class AppController {
             this.ui.setStatus(`⚠️ เน็ตช้า โหลดข้อมูลไม่สำเร็จ — แตะเพื่อลองใหม่${extra}`, "text-red-300 font-bold");
             return;
         }
+        if (this.db.storageFull) {
+            this.ui.setStatus(`⚠️ พื้นที่เครื่องเต็ม — แตะเพื่อตรวจ · รออัปโหลด: ${pendingCount}`, "text-red-300 font-bold");
+            return;
+        }
         if (pendingCount > 0) {
             this.ui.setStatus(`${dbName} ⏳ รออัปโหลด: ${pendingCount}`, "text-yellow-500 font-bold");
         } else {
@@ -2613,6 +2661,93 @@ class AppController {
             ui.populateMachines(this.machineAssignments);
             if (keep && [...mSelect.options].some(o => o.value === keep)) mSelect.value = keep;
             if (partChanged) this.handleMachineChange();
+        }
+    }
+
+    // หน้าตรวจระบบ: พื้นที่ในเครื่อง (Local Storage), คิวรออัปโหลด, การเชื่อมต่อ
+    async showDiagnostics() {
+        const kb = n => (n / 1024).toFixed(n < 10240 ? 1 : 0);
+        const groups = { 'คิวรออัปโหลด (ข้อมูลการวัด)': 0, 'cache รูปตำแหน่งวัด': 0, 'รายชื่อเครื่อง/พนักงาน': 0, 'อื่นๆ': 0 };
+        let total = 0, imgCount = 0;
+        try {
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                const size = (k.length + (localStorage.getItem(k) || '').length) * 2; // UTF-16
+                total += size;
+                if (k === 'cpk_pending_queue') groups['คิวรออัปโหลด (ข้อมูลการวัด)'] += size;
+                else if (k.startsWith('cpk_img_')) { groups['cache รูปตำแหน่งวัด'] += size; imgCount++; }
+                else if (k === 'cpk_master_cache') groups['รายชื่อเครื่อง/พนักงาน'] += size;
+                else groups['อื่นๆ'] += size;
+            }
+        } catch (e) { /* ignore */ }
+        // เบราว์เซอร์ส่วนใหญ่ให้ Local Storage ราว 5 MB ต่อเว็บ
+        const LIMIT = 5 * 1024 * 1024;
+        const pct = Math.min(100, Math.round(total / LIMIT * 100));
+        const barColor = pct >= 85 ? '#dc2626' : pct >= 60 ? '#f59e0b' : '#16a34a';
+        const pending = this.db.pendingQueue ? this.db.pendingQueue.length : 0;
+        const online = navigator.onLine !== false;
+        let conn = '';
+        if (navigator.connection) {
+            const c = navigator.connection;
+            conn = [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? 'ping ' + c.rtt + ' ms' : ''].filter(Boolean).join(' · ');
+        }
+        const row = (label, val, warn) => `<tr><td style="padding:4px 8px;color:#475569">${label}</td><td style="padding:4px 8px;text-align:right;font-weight:700;${warn ? 'color:#dc2626' : ''}">${val}</td></tr>`;
+
+        document.getElementById('diag-modal')?.remove();
+        const modal = document.createElement('div');
+        modal.id = 'diag-modal';
+        modal.style.cssText = 'position:fixed;inset:0;z-index:9998;background:rgba(15,23,42,.6);display:flex;align-items:center;justify-content:center;padding:16px;';
+        modal.innerHTML = `<div style="background:#fff;border-radius:16px;padding:22px;max-width:460px;width:100%;max-height:90vh;overflow:auto;box-shadow:0 20px 50px rgba(0,0,0,.35)">
+            <div style="font-size:19px;font-weight:700;color:#1e3a8a">🩺 ตรวจระบบเครื่องนี้</div>
+            <div style="margin-top:14px;font-weight:700;color:#334155">พื้นที่ในเครื่อง (Local Storage)</div>
+            <div style="background:#e2e8f0;border-radius:8px;height:14px;margin-top:6px;overflow:hidden"><div style="width:${pct}%;height:100%;background:${barColor}"></div></div>
+            <div style="font-size:13px;color:#475569;margin-top:4px">ใช้ไป ${kb(total)} KB จากประมาณ ${kb(LIMIT)} KB (${pct}%) ${pct >= 85 ? '— <b style="color:#dc2626">ใกล้เต็ม</b>' : ''}</div>
+            <table style="width:100%;font-size:14px;margin-top:8px">
+                ${Object.entries(groups).map(([k, v]) => row(k + (k.startsWith('cache รูป') ? ` (${imgCount} รูป)` : ''), kb(v) + ' KB')).join('')}
+            </table>
+            <div style="margin-top:12px;font-weight:700;color:#334155">การเชื่อมต่อ</div>
+            <table style="width:100%;font-size:14px">
+                ${row('อินเทอร์เน็ต', online ? 'ออนไลน์' : 'ออฟไลน์', !online)}
+                ${conn ? row('ความเร็วโดยประมาณ', conn) : ''}
+                ${row('โหลดข้อมูลจาก Google Sheets', this.db.lastLoadFailed ? 'ไม่สำเร็จ' : 'สำเร็จ', this.db.lastLoadFailed)}
+                ${row('รออัปโหลด', pending + ' รายการ', pending > 0)}
+                ${this.db.storageFull ? row('บันทึกคิวลงเครื่อง', 'พื้นที่เต็ม!', true) : ''}
+            </table>
+            <div id="diag-ping" style="font-size:13px;color:#475569;margin-top:6px">กำลังวัดเวลาตอบสนองของ Google Sheets...</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px">
+                <button type="button" id="diag-sync" style="flex:1;background:#1d4ed8;color:#fff;font-weight:700;border:none;border-radius:10px;padding:10px">⬆️ อัปโหลดตอนนี้</button>
+                <button type="button" id="diag-clear" style="flex:1;background:#f59e0b;color:#fff;font-weight:700;border:none;border-radius:10px;padding:10px">🧹 ล้าง cache รูป</button>
+                <button type="button" id="diag-close" style="flex-basis:100%;background:#e2e8f0;color:#334155;font-weight:700;border:none;border-radius:10px;padding:10px">ปิด</button>
+            </div>
+            <div style="font-size:12px;color:#64748b;margin-top:8px">"ล้าง cache รูป" ปลอดภัย — ลบเฉพาะรูปตำแหน่งวัดที่เก็บไว้ (จะโหลดใหม่เมื่อเปิดดู) ไม่ลบข้อมูลที่รออัปโหลด</div>
+        </div>`;
+        document.body.appendChild(modal);
+        modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
+        modal.querySelector('#diag-close').onclick = () => modal.remove();
+        modal.querySelector('#diag-clear').onclick = () => {
+            GoogleSheetService.clearImageCache();
+            if (this.db._saveQueueToLocal) this.db._saveQueueToLocal();
+            this.showDiagnostics();
+        };
+        modal.querySelector('#diag-sync').onclick = async () => {
+            modal.remove();
+            await this.retryConnection();
+        };
+
+        // วัดเวลาตอบสนองของ Apps Script (ขอข้อมูลแค่วันนี้ — เล็ก)
+        if (AppConfig.USE_GOOGLE_SHEET) {
+            const t0 = performance.now();
+            try {
+                const today = StatUtils.dateToISO(new Date());
+                const res = await fetchWithTimeout(`${AppConfig.GOOGLE_SHEET_URL}?action=get&from=${today}&to=${today}`, {}, 30000);
+                await res.json();
+                const sec = ((performance.now() - t0) / 1000).toFixed(1);
+                const el = document.getElementById('diag-ping');
+                if (el) el.innerHTML = `Google Sheets ตอบกลับใน <b style="color:${sec > 8 ? '#dc2626' : '#16a34a'}">${sec} วินาที</b> ${sec > 8 ? '(ช้า — เน็ตหรือ Apps Script ช้า)' : '(ปกติ)'}`;
+            } catch (e) {
+                const el = document.getElementById('diag-ping');
+                if (el) el.innerHTML = `<b style="color:#dc2626">ติดต่อ Google Sheets ไม่ได้ภายใน 30 วินาที</b>`;
+            }
         }
     }
 
@@ -3383,8 +3518,8 @@ function startApp() {
     // แตะที่สถานะ "รออัปโหลด" เพื่อสั่งอัปโหลดทันที
     if (databaseService.syncBackground && uiService.elements.statusText) {
         uiService.elements.statusText.style.cursor = 'pointer';
-        uiService.elements.statusText.title = 'แตะเพื่อลองเชื่อมต่อใหม่ / อัปโหลดข้อมูลที่ค้างทันที';
-        uiService.elements.statusText.addEventListener('click', () => appInstance.retryConnection());
+        uiService.elements.statusText.title = 'แตะเพื่อตรวจระบบ / อัปโหลดข้อมูลที่ค้าง';
+        uiService.elements.statusText.addEventListener('click', () => appInstance.showDiagnostics());
     }
 }
 
