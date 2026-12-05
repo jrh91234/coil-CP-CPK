@@ -186,7 +186,12 @@ class AppearanceService {
             });
             return { ts, result: failed.length ? 'FAIL' : 'PASS' };
         }
-        return this._post('add_appearance', record);
+        // server กันบันทึกซ้ำจากชุดรูปเดิมแล้ว — ลองซ้ำได้อย่างปลอดภัย
+        try {
+            return await this._post('add_appearance', record, 90000);
+        } catch (err) {
+            return await this._post('add_appearance', record, 90000);
+        }
     }
 
     async getRecords(range) {
