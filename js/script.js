@@ -313,8 +313,17 @@ class GoogleSheetService {
         this.url = url;
         this.onSyncUpdate = onSyncUpdate;
         this.pendingQueue = JSON.parse(localStorage.getItem('cpk_pending_queue') || '[]');
+        // รายการเก่าในคิวที่ยังไม่มี clientId — ใส่ให้ เพื่อให้ server กันบันทึกซ้ำได้
+        let patched = false;
+        this.pendingQueue.forEach(r => { if (!r.clientId) { r.clientId = GoogleSheetService.newClientId(); patched = true; } });
+        if (patched) localStorage.setItem('cpk_pending_queue', JSON.stringify(this.pendingQueue));
         this.cachedData = [];
         this.isSyncing = false;
+        this.startAutoSync();
+    }
+
+    static newClientId() {
+        return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
     }
 
     _saveQueueToLocal() {
@@ -323,7 +332,10 @@ class GoogleSheetService {
     }
 
     async save(record) {
-        record.timestamp = new Date().toLocaleString('th-TH', { hour12: false });
+        const now = new Date();
+        record.timestamp = now.toLocaleString('th-TH', { hour12: false });
+        record.clientTime = now.getTime();
+        record.clientId = GoogleSheetService.newClientId();
         this.pendingQueue.push(record);
         this.cachedData.push(record);
         this._saveQueueToLocal();
@@ -410,7 +422,13 @@ class GoogleSheetService {
                 this._saveQueueToLocal();
             }
 
-            this.cachedData = [...serverData, ...this.pendingQueue];
+            // แถวที่อัปโหลดช้า (เน็ตช้า) ถูกต่อท้ายชีตแต่ใช้เวลาวัดจริง — เรียงตามเวลาให้กราฟถูกลำดับ
+            const tsOf = r => { const d = StatUtils.parseThaiDateTime(r.timestamp); return d ? d.getTime() : 0; };
+            const sortedServer = serverData
+                .map((r, i) => ({ r, i, t: tsOf(r) }))
+                .sort((a, b) => (a.t - b.t) || (a.i - b.i))
+                .map(x => x.r);
+            this.cachedData = [...sortedServer, ...this.pendingQueue];
             this.syncBackground();
             return this.cachedData;
         } catch (error) {
@@ -424,33 +442,86 @@ class GoogleSheetService {
         return this.cachedData;
     }
 
+    // ยิง POST พร้อม timeout — ถ้าเน็ตค้าง fetch จะไม่ค้างตลอดไปจน isSyncing ติด true
+    async _postJson(payload, timeoutMs) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+            const response = await fetch(this.url, {
+                method: 'POST',
+                body: JSON.stringify(payload),
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                signal: ctrl.signal
+            });
+            return await response.json();
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    // เริ่มตัวตั้งเวลาลองอัปโหลดซ้ำอัตโนมัติ + ลองใหม่ทันทีเมื่อเน็ตกลับมา / กลับมาที่แท็บ
+    startAutoSync() {
+        if (this._autoSyncStarted) return;
+        this._autoSyncStarted = true;
+        const kick = () => { if (this.pendingQueue.length > 0) this.syncBackground(); };
+        setInterval(kick, 30000);
+        window.addEventListener('online', kick);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(); });
+    }
+
     async syncBackground() {
         if (this.isSyncing || this.pendingQueue.length === 0) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
         this.isSyncing = true;
         if (this.onSyncUpdate) this.onSyncUpdate(this.pendingQueue.length);
 
-        while (this.pendingQueue.length > 0) {
-            const recordToSync = this.pendingQueue[0];
-            try {
-                const response = await fetch(this.url, {
-                    method: 'POST',
-                    body: JSON.stringify({ action: "add", data: recordToSync }),
-                    headers: { 'Content-Type': 'text/plain;charset=utf-8' }
-                });
-                const result = await response.json();
+        try {
+            // 1) อัปโหลดเป็นชุด (เร็วกว่าทีละแถวมาก) — ถ้า backend ยังไม่รองรับ add_batch จะตกไปใช้ทีละแถว
+            if (this.batchSupported !== false) {
+                while (this.pendingQueue.length > 0) {
+                    const chunk = this.pendingQueue.slice(0, 25);
+                    let result;
+                    try {
+                        result = await this._postJson({ action: "add_batch", data: chunk }, 90000);
+                    } catch (error) {
+                        return; // เน็ต/timeout — ไว้ลองรอบหน้า
+                    }
+                    if (result && result.success) {
+                        // ตัดเฉพาะรายการที่ส่งไปแล้ว (ระหว่างรอ อาจมีรายการใหม่ต่อท้ายคิว)
+                        this.pendingQueue = this.pendingQueue.filter(r => !chunk.includes(r));
+                        this._saveQueueToLocal();
+                        continue;
+                    }
+                    if (result && /Invalid action/i.test(String(result.error || ''))) {
+                        this.batchSupported = false;
+                        break;
+                    }
+                    console.error('add_batch failed:', result && result.error);
+                    return;
+                }
+                if (this.batchSupported !== false) return;
+            }
 
-                if (result.success) {
-                    this.pendingQueue.shift();
+            // 2) แบบเดิมทีละแถว — รายการที่ server ปฏิเสธจะไม่บล็อกรายการอื่นในคิวอีกต่อไป
+            const snapshot = this.pendingQueue.slice();
+            for (const record of snapshot) {
+                let result;
+                try {
+                    result = await this._postJson({ action: "add", data: record }, 30000);
+                } catch (error) {
+                    return;
+                }
+                if (result && result.success) {
+                    this.pendingQueue = this.pendingQueue.filter(r => r !== record);
                     this._saveQueueToLocal();
                 } else {
-                    break;
+                    console.error('add failed:', result && result.error);
                 }
-            } catch (error) {
-                break;
             }
+        } finally {
+            this.isSyncing = false;
+            if (this.onSyncUpdate) this.onSyncUpdate(this.pendingQueue.length);
         }
-        this.isSyncing = false;
-        if (this.onSyncUpdate) this.onSyncUpdate(this.pendingQueue.length);
     }
 
     async getMasterData() {
@@ -3151,4 +3222,11 @@ window.onload = () => {
 
     appInstance = new AppController(databaseService, uiService);
     appInstance.init();
+
+    // แตะที่สถานะ "รออัปโหลด" เพื่อสั่งอัปโหลดทันที
+    if (databaseService.syncBackground && uiService.elements.statusText) {
+        uiService.elements.statusText.style.cursor = 'pointer';
+        uiService.elements.statusText.title = 'แตะเพื่ออัปโหลดข้อมูลที่ค้างทันที';
+        uiService.elements.statusText.addEventListener('click', () => databaseService.syncBackground());
+    }
 };
