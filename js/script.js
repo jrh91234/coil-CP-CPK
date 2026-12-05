@@ -308,6 +308,13 @@ class InMemoryService {
     }
 }
 
+// fetch พร้อม timeout — เน็ตช้าแล้วคำขอค้าง จะไม่กินช่องเชื่อมต่อของเบราว์เซอร์ไว้ตลอด
+function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
 class GoogleSheetService {
     constructor(url, onSyncUpdate) {
         this.url = url;
@@ -320,6 +327,11 @@ class GoogleSheetService {
         this.cachedData = [];
         this.isSyncing = false;
         this.startAutoSync();
+    }
+
+    // master data ชุดล่าสุดที่เคยโหลดได้
+    getCachedMaster() {
+        try { return JSON.parse(localStorage.getItem('cpk_master_cache') || 'null'); } catch (e) { return null; }
     }
 
     static newClientId() {
@@ -403,9 +415,29 @@ class GoogleSheetService {
             if (options.to) params.set('to', options.to);
             const isRanged = !!(options.from || options.to);
 
-            const response = await fetch(`${this.url}?${params.toString()}`, { signal: options.signal });
-            const result = await response.json();
+            // timeout — เน็ตช้า/Apps Script ค้าง จะไม่ทำให้หน้าเว็บค้างที่ "กำลังเชื่อมต่อ" ตลอดไป
+            const ctrl = new AbortController();
+            const onOuterAbort = () => ctrl.abort();
+            if (options.signal) {
+                if (options.signal.aborted) ctrl.abort();
+                else options.signal.addEventListener('abort', onOuterAbort, { once: true });
+            }
+            const timer = setTimeout(() => ctrl.abort(), options.timeoutMs || 60000);
+            let result;
+            try {
+                const response = await fetch(`${this.url}?${params.toString()}`, { signal: ctrl.signal });
+                result = await response.json();
+            } catch (err) {
+                // ผู้ใช้เปลี่ยนตัวกรอง (abort จากภายนอก) → ส่งต่อ AbortError ตามเดิม, ถ้า timeout → ถือเป็นโหลดไม่สำเร็จ
+                if (options.signal && options.signal.aborted) throw err;
+                throw new Error(err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || 'network');
+            } finally {
+                clearTimeout(timer);
+                if (options.signal) options.signal.removeEventListener('abort', onOuterAbort);
+            }
+            if (!result || result.success === false) throw new Error((result && result.error) || 'load failed');
             const serverData = result.data || [];
+            this.lastLoadFailed = false;
 
             // เทียบ pending กับ server ได้เฉพาะตอนดึงข้อมูลทั้งหมด
             // ถ้ากรองช่วงวันที่อยู่ รายการที่อยู่นอกช่วงจะหาไม่เจอ แล้วจะถูกส่งซ้ำโดยไม่จำเป็น
@@ -434,6 +466,7 @@ class GoogleSheetService {
         } catch (error) {
             if (error.name === 'AbortError') throw error;
             console.error("Error fetching from Google Sheets:", error);
+            this.lastLoadFailed = true;
             return this.cachedData.length > 0 ? this.cachedData : this.pendingQueue;
         }
     }
@@ -525,13 +558,26 @@ class GoogleSheetService {
     }
 
     async getMasterData() {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 30000);
         try {
-            const response = await fetch(`${this.url}?action=get_master`);
+            const response = await fetch(`${this.url}?action=get_master`, { signal: ctrl.signal });
             const result = await response.json();
-            return result.data || { operators: [], machineAssignments: {} };
+            if (result && result.data) {
+                try { localStorage.setItem('cpk_master_cache', JSON.stringify(result.data)); } catch (e) { /* storage เต็ม — ข้าม */ }
+                return result.data;
+            }
+            throw new Error((result && result.error) || 'no master data');
         } catch (error) {
             console.error("Error fetching Master Data:", error);
+            // เน็ตช้า/หลุด — ใช้ master data ชุดล่าสุดที่เคยโหลดได้ เพื่อให้ยังกรอกข้อมูลได้
+            try {
+                const cached = JSON.parse(localStorage.getItem('cpk_master_cache') || 'null');
+                if (cached) return cached;
+            } catch (e) { /* ignore */ }
             return { operators: [], machineAssignments: {} };
+        } finally {
+            clearTimeout(timer);
         }
     }
 }
@@ -1111,6 +1157,45 @@ class DashboardUI {
         `;
         document.getElementById('val-modal-cancel').onclick = () => modal.remove();
         document.getElementById('val-modal-confirm').onclick = () => { modal.remove(); onConfirm(); };
+    }
+
+    // หน้าจอบังทั้งหน้าระหว่างเชื่อมต่อ Google Sheets — กันพนักงานกดบันทึกก่อนเชื่อมต่อสำเร็จ
+    showConnectOverlay(state) {
+        let el = document.getElementById('connect-overlay');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'connect-overlay';
+            el.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.72);display:flex;align-items:center;justify-content:center;padding:16px;';
+            document.body.appendChild(el);
+        }
+        clearInterval(this._overlayTicker);
+        const box = 'background:#fff;border-radius:16px;padding:28px 32px;max-width:420px;width:100%;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.35);font-family:inherit;';
+        if (state === 'failed') {
+            el.innerHTML = `<div style="${box}">
+                <div style="font-size:44px;line-height:1">⚠️</div>
+                <div style="font-size:20px;font-weight:700;color:#b91c1c;margin-top:10px">เชื่อมต่อ Google Sheets ไม่สำเร็จ</div>
+                <div style="color:#475569;margin-top:8px">เน็ตช้าหรือหลุด — ยังห้ามบันทึกข้อมูล<br>ตรวจสอบสัญญาณเน็ต แล้วกด "ลองใหม่"</div>
+                <button type="button" id="connect-retry-btn" style="margin-top:18px;background:#1d4ed8;color:#fff;font-weight:700;font-size:18px;border:none;border-radius:10px;padding:12px 28px;cursor:pointer">🔄 ลองใหม่</button>
+            </div>`;
+            el.querySelector('#connect-retry-btn').onclick = () => location.reload();
+            return;
+        }
+        const t0 = Date.now();
+        el.innerHTML = `<div style="${box}">
+            <div class="animate-spin" style="width:48px;height:48px;margin:0 auto;border:5px solid #dbeafe;border-top-color:#1d4ed8;border-radius:50%"></div>
+            <div style="font-size:20px;font-weight:700;color:#1e3a8a;margin-top:14px">กำลังเชื่อมต่อ Google Sheets...</div>
+            <div style="color:#b91c1c;font-weight:700;margin-top:6px">⛔ กรุณารอ ห้ามกดอะไรจนกว่าหน้านี้จะหายไป</div>
+            <div id="connect-overlay-elapsed" style="color:#64748b;margin-top:8px;font-size:14px">0 วินาที</div>
+        </div>`;
+        this._overlayTicker = setInterval(() => {
+            const t = document.getElementById('connect-overlay-elapsed');
+            if (t) t.innerText = `${Math.round((Date.now() - t0) / 1000)} วินาที`;
+        }, 1000);
+    }
+
+    hideConnectOverlay() {
+        clearInterval(this._overlayTicker);
+        document.getElementById('connect-overlay')?.remove();
     }
 
     setStatus(text, colorClass) {
@@ -2425,6 +2510,7 @@ class AppController {
 
         this.ui.setStatus("กำลังเชื่อมต่อและโหลดข้อมูล...", "text-yellow-400");
         this.ui.setLoadingState(true);
+        this.ui.showConnectOverlay('loading');
 
         // ตั้งช่วงวันที่เริ่มต้นก่อน เพื่อให้ request แรกดึงเฉพาะข้อมูลที่ต้องใช้จริง
         this._applyDatePreset(AppConfig.DEFAULT_DATE_PRESET_DAYS);
@@ -2435,7 +2521,11 @@ class AppController {
             .then(records => { this.loadedRangeKey = range.key; return records; })
             .catch(err => { console.error('โหลดข้อมูลการวัดครั้งแรกไม่สำเร็จ:', err); return null; });
 
-        const masterData = await this.db.getMasterData();
+        // master data (รายชื่อเครื่อง/พนักงาน) เปลี่ยนไม่บ่อย — ใช้ชุดในเครื่องก่อน ไม่ต้องรอเปิด Master Sheet (ช้า)
+        const cachedMaster = this.db.getCachedMaster ? this.db.getCachedMaster() : null;
+        const masterReady = this.db.getMasterData();
+        const masterData = cachedMaster || await masterReady;
+        if (cachedMaster) masterReady.then(fresh => this._applyFreshMaster(cachedMaster, fresh));
         this.machineAssignments = masterData.machineAssignments || {};
 
         // ค่าตั้งรอบการตรวจ (js/settings.js) ต้องใช้ก่อน module รอบตรวจ init
@@ -2470,21 +2560,84 @@ class AppController {
         }
         this._initializing = false;
 
+        const dbName = AppConfig.USE_GOOGLE_SHEET ? "Google Sheets (เชื่อมต่อแล้ว)" : "In-Memory (ทดสอบ)";
+
         // ถ้า prefetch สำเร็จ ให้ใช้ cache ที่ได้มาเลย ไม่ต้องยิงซ้ำ
         const prefetched = await recordsReady;
         await this.refreshDashboard(false, prefetched !== null);
-
         this.ui.setLoadingState(false);
-        const dbName = AppConfig.USE_GOOGLE_SHEET ? "Google Sheets (เชื่อมต่อแล้ว)" : "In-Memory (ทดสอบ)";
+        this._finishConnectOverlay();
+
         const pendingCount = this.db.pendingQueue ? this.db.pendingQueue.length : 0;
         this.updateHeaderStatus(dbName, pendingCount);
     }
 
     updateHeaderStatus(dbName, pendingCount) {
+        if (this.db.lastLoadFailed) {
+            const extra = pendingCount > 0 ? ` · รออัปโหลด: ${pendingCount}` : '';
+            this.ui.setStatus(`⚠️ เน็ตช้า โหลดข้อมูลไม่สำเร็จ — แตะเพื่อลองใหม่${extra}`, "text-red-300 font-bold");
+            return;
+        }
         if (pendingCount > 0) {
             this.ui.setStatus(`${dbName} ⏳ รออัปโหลด: ${pendingCount}`, "text-yellow-500 font-bold");
         } else {
             this.ui.setStatus(dbName, "text-green-400");
+        }
+    }
+
+    // ปิดหน้าจอบัง เมื่อโหลดข้อมูลจาก Google Sheets สำเร็จ — ถ้าไม่สำเร็จให้ค้างไว้พร้อมปุ่มลองใหม่
+    _finishConnectOverlay() {
+        if (AppConfig.USE_GOOGLE_SHEET && this.db.lastLoadFailed) {
+            this.ui.showConnectOverlay('failed');
+        } else {
+            this.ui.hideConnectOverlay();
+        }
+    }
+
+    // master data จาก server มาถึงหลังแสดงหน้าจาก cache — อัปเดต dropdown โดยไม่ล้างค่าที่เลือกอยู่
+    _applyFreshMaster(cached, fresh) {
+        if (!fresh || !fresh.machineAssignments || Object.keys(fresh.machineAssignments).length === 0) return;
+        const ui = this.ui;
+        if (JSON.stringify(fresh.operators || []) !== JSON.stringify(cached.operators || [])) {
+            const opSelect = document.getElementById('operator');
+            const keep = opSelect ? opSelect.value : '';
+            ui.populateOperators(fresh.operators || []);
+            const op2 = document.getElementById('operator');
+            if (op2 && keep && [...op2.options].some(o => o.value === keep)) op2.value = keep;
+        }
+        if (JSON.stringify(fresh.machineAssignments) !== JSON.stringify(cached.machineAssignments || {})) {
+            const mSelect = ui.elements.machineSelect;
+            const keep = mSelect.value;
+            const partChanged = keep && (cached.machineAssignments || {})[keep] !== fresh.machineAssignments[keep];
+            this.machineAssignments = fresh.machineAssignments;
+            ui.populateMachines(this.machineAssignments);
+            if (keep && [...mSelect.options].some(o => o.value === keep)) mSelect.value = keep;
+            if (partChanged) this.handleMachineChange();
+        }
+    }
+
+    // แตะสถานะบนหัวเว็บ: ถ้าโหลดไม่สำเร็จ → โหลดใหม่, และอัปโหลดคิวที่ค้าง
+    async retryConnection() {
+        if (this._retrying) return;
+        this._retrying = true;
+        const dbName = AppConfig.USE_GOOGLE_SHEET ? "Google Sheets (เชื่อมต่อแล้ว)" : "In-Memory (ทดสอบ)";
+        try {
+            if (this.db.lastLoadFailed) {
+                this.ui.setStatus("กำลังลองเชื่อมต่อใหม่...", "text-yellow-400");
+                this.ui.showConnectOverlay('loading');
+                if (this.machineAssignments && Object.keys(this.machineAssignments).length === 0 && this.db.getMasterData) {
+                    // ตอนเปิดหน้าโหลด master data ไม่ได้ — โหลดหน้าใหม่ทั้งหมดง่ายและชัวร์ที่สุด
+                    location.reload();
+                    return;
+                }
+                this.loadedRangeKey = null;
+                await this.refreshDashboard(false, false);
+                this._finishConnectOverlay();
+            }
+            if (this.db.syncBackground) await this.db.syncBackground();
+        } finally {
+            this._retrying = false;
+            this.updateHeaderStatus(dbName, this.db.pendingQueue ? this.db.pendingQueue.length : 0);
         }
     }
 
@@ -3205,7 +3358,8 @@ class AppController {
 // -----------------------------------------------------
 // 6. BOOTSTRAP / ENTRY POINT
 // -----------------------------------------------------
-window.onload = () => {
+// เริ่มทันทีที่ HTML + สคริปต์พร้อม ไม่ต้องรอรูป/ฟอนต์โหลดครบ (window.onload ช้ามากเมื่อเน็ตช้า)
+function startApp() {
     const uiService = new DashboardUI();
     let appInstance = null;
 
@@ -3221,12 +3375,21 @@ window.onload = () => {
         : new InMemoryService();
 
     appInstance = new AppController(databaseService, uiService);
-    appInstance.init();
+    appInstance.init().catch(err => {
+        console.error('init failed:', err);
+        uiService.showConnectOverlay('failed');
+    });
 
     // แตะที่สถานะ "รออัปโหลด" เพื่อสั่งอัปโหลดทันที
     if (databaseService.syncBackground && uiService.elements.statusText) {
         uiService.elements.statusText.style.cursor = 'pointer';
-        uiService.elements.statusText.title = 'แตะเพื่ออัปโหลดข้อมูลที่ค้างทันที';
-        uiService.elements.statusText.addEventListener('click', () => databaseService.syncBackground());
+        uiService.elements.statusText.title = 'แตะเพื่อลองเชื่อมต่อใหม่ / อัปโหลดข้อมูลที่ค้างทันที';
+        uiService.elements.statusText.addEventListener('click', () => appInstance.retryConnection());
     }
-};
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startApp);
+} else {
+    startApp();
+}

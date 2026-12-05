@@ -190,7 +190,7 @@ class AppearanceService {
         const params = new URLSearchParams({ action: 'get_appearance' });
         if (range?.from) params.set('from', range.from);
         if (range?.to) params.set('to', range.to);
-        const res = await fetch(`${this.url}?${params.toString()}`);
+        const res = await fetchWithTimeout(`${this.url}?${params.toString()}`, {}, 45000);
         const json = await res.json();
         if (!json.success) throw new Error(json.error || 'โหลดข้อมูลตรวจสภาพภายนอกไม่สำเร็จ');
         return json.data || { records: [], lastByMachine: {} };

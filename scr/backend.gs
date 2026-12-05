@@ -312,15 +312,30 @@ class SheetRepository {
    */
   getAllRecords(range) {
     const sheet = this._getSheet();
-    const values = sheet.getDataRange().getValues();
-
-    if (values.length <= 1) return [];
+    const lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return [];
 
     const start = range ? DateRange.start(range.from) : null;
     const end   = range ? DateRange.end(range.to)     : null;
 
+    // เร็วขึ้นเมื่อชีตใหญ่: อ่านเฉพาะคอลัมน์วันที่ก่อน แล้วอ่านข้อมูลเต็มเฉพาะตั้งแต่แถวแรกที่อยู่ในช่วง
+    // (แถวถูกต่อท้ายตามเวลา — แถวที่อัปโหลดช้าจะอยู่หลังแถวนี้เสมอ จึงไม่ตกหล่น)
+    let firstRow = 2;
+    if (start) {
+      const times = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      firstRow = lastRow + 1;
+      for (let i = 0; i < times.length; i++) {
+        const v = times[i][0];
+        const t = (v instanceof Date) ? v : new Date(v);
+        // แถวที่อ่านวันที่ไม่ได้ ถือว่าอยู่ในช่วง (ให้ตัวกรองด้านล่างตัดสิน)
+        if (isNaN(t.getTime()) || t >= start) { firstRow = i + 2; break; }
+      }
+      if (firstRow > lastRow) return [];
+    }
+    const values = sheet.getRange(firstRow, 1, lastRow - firstRow + 1, 7).getValues();
+
     const records = [];
-    for (let i = 1; i < values.length; i++) {
+    for (let i = 0; i < values.length; i++) {
       const row = values[i];
       const ts = (row[0] instanceof Date) ? row[0] : new Date(row[0]);
       const isValidDate = (ts instanceof Date) && !isNaN(ts.getTime());
@@ -332,7 +347,7 @@ class SheetRepository {
       }
 
       records.push({
-        rowNumber: i + 1,
+        rowNumber: firstRow + i,
         timestamp: isValidDate ? ResponseHelper.formatDate(ts) : row[0],
         machine: row[1],
         part: row[2],

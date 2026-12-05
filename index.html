@@ -27,6 +27,13 @@
     <link rel="stylesheet" href="css/style.css">
 </head>
 <body class="bg-gray-100 text-gray-800 min-h-screen flex flex-col">
+    <!-- บังทั้งหน้าจนกว่าจะเชื่อมต่อ Google Sheets สำเร็จ (js/script.js เป็นคนปิด) -->
+    <div id="connect-overlay" style="position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.72);display:flex;align-items:center;justify-content:center;padding:16px;">
+        <div style="background:#fff;border-radius:16px;padding:28px 32px;max-width:420px;width:100%;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.35);">
+            <div style="font-size:20px;font-weight:700;color:#1e3a8a;">กำลังเชื่อมต่อ Google Sheets...</div>
+            <div style="color:#b91c1c;font-weight:700;margin-top:6px;">⛔ กรุณารอ ห้ามกดอะไรจนกว่าหน้านี้จะหายไป</div>
+        </div>
+    </div>
 
     <!-- Navigation -->
     <nav class="bg-blue-900 text-white p-4 shadow-md">
