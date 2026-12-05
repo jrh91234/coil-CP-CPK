@@ -9,8 +9,9 @@ const APPEARANCE_DEFAULTS = {
     INTERVAL_MIN: 60,                                   // แก้ได้จาก Config: APPEARANCE_INTERVAL_MIN
     PART_INTERVAL_MIN: {},                              // ความถี่แยกตามรุ่น (ไม่ใส่ = ใช้ INTERVAL_MIN)
     CHECKLIST: ['บิดงอ / เสียรูป', 'รอยขีดข่วนที่ตัวงาน'], // แก้ได้จาก Config: APPEARANCE_CHECKLIST
-    PHOTO_MAX_SIDE: 1920,     // ขนาดปกติ (ด้านยาวสุด px)
-    PHOTO_QUALITY: 0.85,
+    PHOTO_MAX_SIDE: 1280,     // ด้านยาวสุด (px) — เล็กลงให้อัปโหลดผ่านเน็ตช้าได้ (~150-300 KB/รูป)
+    PHOTO_QUALITY: 0.75,
+    PHOTO_UPLOAD_TIMEOUT_MS: 90 * 1000, // อัปโหลดรูปเกินนี้ถือว่าล้มเหลว (ไม่ค้างตลอดไป)
     PHOTO_MAX_AGE_SEC: 120,   // รูปต้องเพิ่งถ่าย (กันเอารูปเก่าในเครื่องมาใช้)
     PHOTO_HASH_KEEP: 300,     // จำลายนิ้วมือรูปที่เคยส่งไว้กี่รูป (กันส่งรูปเดิมซ้ำ)
     SOON_MIN: 10,             // เหลือน้อยกว่านี้ (นาที) = ใกล้ถึงรอบ
@@ -141,12 +142,18 @@ class AppearanceService {
         this._memRecords = [];      // โหมดทดสอบ (In-Memory)
     }
 
-    async _post(action, data) {
-        const res = await fetch(this.url, {
-            method: 'POST',
-            body: JSON.stringify({ action, data }),
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' }
-        });
+    async _post(action, data, timeoutMs = 60000) {
+        let res;
+        try {
+            res = await fetchWithTimeout(this.url, {
+                method: 'POST',
+                body: JSON.stringify({ action, data }),
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+            }, timeoutMs);
+        } catch (err) {
+            if (err && err.name === 'AbortError') throw new Error('หมดเวลารอ — เน็ตช้าเกินไป');
+            throw new Error('เชื่อมต่อไม่ได้ — ตรวจสอบอินเทอร์เน็ต');
+        }
         const json = await res.json();
         if (!json.success) throw new Error(json.error || 'เกิดข้อผิดพลาดจาก server');
         return json.data;
@@ -156,7 +163,12 @@ class AppearanceService {
         if (!this.useCloud) {
             return { id: `local-${Date.now()}-${payload.index}`, url: payload.dataUrl, name: 'local.jpg' };
         }
-        return this._post('upload_appearance_photo', payload);
+        // ลองซ้ำ 1 ครั้งถ้าเน็ตสะดุด
+        try {
+            return await this._post('upload_appearance_photo', payload, APPEARANCE_DEFAULTS.PHOTO_UPLOAD_TIMEOUT_MS);
+        } catch (err) {
+            return await this._post('upload_appearance_photo', payload, APPEARANCE_DEFAULTS.PHOTO_UPLOAD_TIMEOUT_MS);
+        }
     }
 
     async addRecord(record) {
@@ -850,14 +862,22 @@ class AppearanceModule {
                 const photo = this.photos[i];
                 // อัปโหลดแล้วด้วยข้อมูลชุดเดิม → ข้ามได้ (กรณีกดบันทึกซ้ำหลังเน็ตหลุด)
                 if (photo.uploaded && photo.uploaded.sig === sig) continue;
-                setBtn(`กำลังอัปโหลดรูป ${n + 1}/${total}...`);
+                const kb = Math.round((photo.dataUrl.length * 0.75) / 1024);
+                const upT0 = Date.now();
+                setBtn(`กำลังอัปโหลดรูป ${n + 1}/${total} (~${kb} KB)...`);
                 const slot = APPEARANCE_PHOTO_SLOTS[i];
                 const stamped = await this._stamp(photo.dataUrl, {
                     time: timeText, machine, part, operator, result, index: n + 1, total, label: slot.label
                 });
-                const saved = await this.service.uploadPhoto({
-                    dataUrl: stamped, machine, part, operator, result, index: n + 1, slot: slot.key, label: slot.label
-                });
+                const upTicker = setInterval(() => setBtn(`กำลังอัปโหลดรูป ${n + 1}/${total} (~${kb} KB) ${Math.round((Date.now() - upT0) / 1000)} วิ...`), 1000);
+                let saved;
+                try {
+                    saved = await this.service.uploadPhoto({
+                        dataUrl: stamped, machine, part, operator, result, index: n + 1, slot: slot.key, label: slot.label
+                    });
+                } finally {
+                    clearInterval(upTicker);
+                }
                 photo.uploaded = { id: saved.id, url: saved.url, sig };
                 this.localThumbs[saved.id] = stamped;
                 this._renderPhotos();

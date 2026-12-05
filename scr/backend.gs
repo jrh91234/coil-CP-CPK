@@ -322,13 +322,25 @@ class SheetRepository {
     // (แถวถูกต่อท้ายตามเวลา — แถวที่อัปโหลดช้าจะอยู่หลังแถวนี้เสมอ จึงไม่ตกหล่น)
     let firstRow = 2;
     if (start) {
-      const times = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-      firstRow = lastRow + 1;
-      for (let i = 0; i < times.length; i++) {
-        const v = times[i][0];
-        const t = (v instanceof Date) ? v : new Date(v);
-        // แถวที่อ่านวันที่ไม่ได้ ถือว่าอยู่ในช่วง (ให้ตัวกรองด้านล่างตัดสิน)
-        if (isNaN(t.getTime()) || t >= start) { firstRow = i + 2; break; }
+      // ชีตมีเป็นแสนแถว — การอ่านคอลัมน์วันที่ทั้งหมดใช้เวลาหลายวินาที
+      // จึงจำ "แถวแรกของวันนั้น" ไว้ใน cache (6 ชม.) ทุกเครื่องที่ขอช่วงเดียวกันได้ใช้ร่วมกัน
+      const cache = CacheService.getScriptCache();
+      const cacheKey = "firstRow_" + String(range.from || "");
+      const cached = Number(cache.get(cacheKey));
+      if (cached >= 2) {
+        // ถอยเผื่อไว้ 300 แถว กรณีมีการลบแถวหลังจาก cache (แถวเลื่อนขึ้น) — แถวเกินจะถูกตัวกรองวันที่ตัดออก
+        firstRow = Math.max(2, Math.min(cached, lastRow + 1) - 300);
+      } else {
+        const times = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+        firstRow = lastRow + 1;
+        for (let i = 0; i < times.length; i++) {
+          const v = times[i][0];
+          const t = (v instanceof Date) ? v : new Date(v);
+          // แถวที่อ่านวันที่ไม่ได้ ถือว่าอยู่ในช่วง (ให้ตัวกรองด้านล่างตัดสิน)
+          if (isNaN(t.getTime()) || t >= start) { firstRow = i + 2; break; }
+        }
+        // ยังไม่มีข้อมูลของช่วงนี้ → ไม่ cache (แถวใหม่จะมาต่อท้าย)
+        if (firstRow <= lastRow) cache.put(cacheKey, String(firstRow), 21600);
       }
       if (firstRow > lastRow) return [];
     }
@@ -723,6 +735,7 @@ function doPost(e) {
         return ResponseHelper.error("รหัสไม่ถูกต้อง");
       }
       const saved = InspectionSettings.save(postData.settings, postData.editor, postData.changes);
+      CacheService.getScriptCache().remove(MASTER_CACHE_KEY); // ให้ทุกเครื่องเห็นค่าใหม่ทันที
       return ResponseHelper.success({ settings: saved }, "Settings saved");
     }
 
@@ -773,6 +786,15 @@ function authorizeApp() {
   Logger.log('✅ Authorization complete — Sheets + Drive permissions granted. Photo folder: ' + folder.getName());
 }
 
+const MASTER_CACHE_KEY = "master_data_v1";
+
+// ถ้าแก้ Config ใน Master Sheet ด้วยมือ (รายชื่อพนักงาน / จับคู่เครื่อง) แล้วอยากให้เห็นผลทันที
+// ให้กดรันฟังก์ชันนี้ใน Apps Script Editor (ปกติจะอัปเดตเองภายใน 10 นาที)
+function clearMasterCache() {
+  CacheService.getScriptCache().remove(MASTER_CACHE_KEY);
+  Logger.log("✅ ล้าง cache Master Data แล้ว");
+}
+
 function doGet(e) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -816,6 +838,12 @@ function doGet(e) {
     // ดึงข้อมูล Master Data (พนักงาน & จับคู่เครื่องจักร) จากแท็บ "Config"
     // ----------------------------------------------------
     if (e.parameter && e.parameter.action === "get_master") {
+      // เปิด Master Sheet อีกไฟล์ช้า (บางครั้งหลายสิบวินาที) — cache ผลไว้ 10 นาที
+      const masterCache = CacheService.getScriptCache();
+      const cachedMaster = masterCache.get(MASTER_CACHE_KEY);
+      if (cachedMaster) {
+        return ContentService.createTextOutput(cachedMaster).setMimeType(ContentService.MimeType.JSON);
+      }
       const ssMaster = SpreadsheetApp.openById(Config.MASTER_SHEET_ID);
       const configSheet = ssMaster.getSheetByName("Config"); // ชี้ไปที่แท็บ Config
       
@@ -871,13 +899,15 @@ function doGet(e) {
           appearanceChecklist = inspectionSettings.appearance.checklist;
         }
       }
-      return ResponseHelper.success({
+      const masterJson = JSON.stringify({ success: true, data: {
         operators: operators,
         machineAssignments: machineAssignments,
         appearanceIntervalMin: appearanceIntervalMin,
         appearanceChecklist: appearanceChecklist,
         inspectionSettings: inspectionSettings
-      });
+      }});
+      try { masterCache.put(MASTER_CACHE_KEY, masterJson, 600); } catch (err) { /* ใหญ่เกิน cache — ข้าม */ }
+      return ContentService.createTextOutput(masterJson).setMimeType(ContentService.MimeType.JSON);
     }
 
     // ----------------------------------------------------
